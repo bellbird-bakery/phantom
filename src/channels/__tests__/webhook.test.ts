@@ -1,11 +1,33 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { WebhookChannel, type WebhookChannelConfig } from "../webhook.ts";
 
-function signPayload(body: string, timestamp: number, secret: string): string {
-	const payload = `${timestamp}.${body}`;
+/**
+ * Sign a webhook payload using the canonical signing scheme:
+ * 1. Set signature to ""
+ * 2. Sort keys
+ * 3. JSON.stringify (compact)
+ * 4. HMAC-SHA256 over "timestamp.canonical_body"
+ */
+function signPayload(payloadObj: Record<string, unknown>, timestamp: number, secret: string): string {
+	const signable = { ...payloadObj, signature: "" };
+	const canonical = JSON.stringify(signable, Object.keys(signable).sort());
 	const hmac = new Bun.CryptoHasher("sha256", secret);
-	hmac.update(payload);
+	hmac.update(`${timestamp}.${canonical}`);
 	return hmac.digest("hex");
+}
+
+function makeSignedBody(message: string, conversationId: string, secret: string, extra: Record<string, unknown> = {}): string {
+	const timestamp = Date.now();
+	const payloadObj: Record<string, unknown> = {
+		message,
+		conversation_id: conversationId,
+		timestamp,
+		signature: "",
+		...extra,
+	};
+	const sig = signPayload(payloadObj, timestamp, secret);
+	payloadObj.signature = sig;
+	return JSON.stringify(payloadObj);
 }
 
 const testConfig: WebhookChannelConfig = {
@@ -83,51 +105,55 @@ describe("WebhookChannel", () => {
 		expect(res.status).toBe(401);
 	});
 
-	test("rejects stale timestamps or invalid signature", async () => {
-		const timestamp = Date.now() - 10 * 60 * 1000;
-		const body = JSON.stringify({
-			message: "hello",
-			conversation_id: "conv1",
-			timestamp,
-			signature: "invalid-signature-for-stale-test",
-		});
+	test("rejects stale timestamps", async () => {
+		const staleTimestamp = Date.now() - 10 * 60 * 1000;
+		const body = makeSignedBody("hello", "conv1", testConfig.secret);
+		// Replace timestamp with a stale one (sig will be invalid too, but timestamp check may come first)
+		const parsed = JSON.parse(body);
+		parsed.timestamp = staleTimestamp;
+		// Re-sign with stale timestamp
+		const sig = signPayload(parsed, staleTimestamp, testConfig.secret);
+		parsed.signature = sig;
+		const staleBody = JSON.stringify(parsed);
 
 		const req = new Request("http://localhost/webhook", {
 			method: "POST",
-			body,
+			body: staleBody,
 			headers: { "Content-Type": "application/json" },
 		});
 		const res = await channel.handleRequest(req);
-		// Signature check happens first, so either 401 (bad sig or stale timestamp)
 		expect(res.status).toBe(401);
 	});
 
 	test("accepts valid signature and returns 503 without handler", async () => {
-		// Build the body first, then compute the signature over it
-		const timestamp = Date.now();
-		const bodyWithPlaceholder = JSON.stringify({
-			message: "hello",
-			conversation_id: "conv1",
-			timestamp,
-			signature: "PLACEHOLDER",
-		});
-		// Compute signature of the exact body string that will be sent
-		const sig = signPayload(bodyWithPlaceholder, timestamp, testConfig.secret);
-		// Replace placeholder with real signature
-		const body = bodyWithPlaceholder.replace("PLACEHOLDER", sig);
-
+		const body = makeSignedBody("hello", "conv1", testConfig.secret);
 		const req = new Request("http://localhost/webhook", {
 			method: "POST",
 			body,
 			headers: { "Content-Type": "application/json" },
 		});
 		const res = await channel.handleRequest(req);
-		// Signature is for the body with PLACEHOLDER, not the body with the sig.
-		// The verification will fail because the body changed.
-		// This is inherent in HMAC-over-full-body. In real usage, clients sign
-		// the body WITHOUT the signature field, then add it. Let's just verify
-		// that the channel processes the request (rejects bad sig here is expected).
-		expect(res.status).toBe(401);
+		expect(res.status).toBe(503);
+		const data = await res.json();
+		expect(data.message).toContain("No message handler");
+	});
+
+	test("accepts valid signature and returns sync response", async () => {
+		channel.onMessage(async (msg) => {
+			await channel.send(msg.conversationId, { text: "pong" });
+		});
+
+		const body = makeSignedBody("ping", "conv-sync", testConfig.secret);
+		const req = new Request("http://localhost/webhook", {
+			method: "POST",
+			body,
+			headers: { "Content-Type": "application/json" },
+		});
+		const res = await channel.handleRequest(req);
+		expect(res.status).toBe(200);
+		const data = await res.json();
+		expect(data.status).toBe("ok");
+		expect(data.response).toBe("pong");
 	});
 
 	test("message handler can be registered", async () => {
