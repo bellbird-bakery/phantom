@@ -362,7 +362,20 @@ export class WebhookChannel implements Channel {
 	}
 
 	private verifySignature(body: string, timestamp: string, signature: string): boolean {
-		const payload = `${timestamp}.${body}`;
+		// Build canonical signing body: parse, set signature to "", re-serialize
+		// with sorted keys. This avoids the chicken-and-egg problem of the
+		// signature being inside the body it signs. Clients must do the same:
+		// build payload with signature="", sort keys, JSON.stringify, then HMAC.
+		let canonical: string;
+		try {
+			const parsed = JSON.parse(body);
+			parsed.signature = "";
+			canonical = JSON.stringify(parsed, Object.keys(parsed).sort());
+		} catch {
+			return false;
+		}
+
+		const payload = `${timestamp}.${canonical}`;
 		const hmac = new Bun.CryptoHasher("sha256", this.config.secret);
 		hmac.update(payload);
 		const expected = hmac.digest("hex");
